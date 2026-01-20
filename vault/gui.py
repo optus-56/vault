@@ -1,12 +1,8 @@
+# vault/gui.py
 import os
-import base64
-import json
-import secrets
-import tempfile
+import uuid
 import tkinter as tk
-from dataclasses import dataclass
 from tkinter import ttk, messagebox, filedialog
-from typing import Any, Dict, List, Tuple
 
 from .storage import (
     VaultError,
@@ -21,14 +17,13 @@ from .utils import now_iso, generate_password
 from .config import KDF_PARAMS
 
 
-def _normalize(s: str) -> str:
+def _norm(s: str) -> str:
     return (s or "").strip().lower()
 
 
-def _find_index(entries, platform: str) -> int:
-    p = _normalize(platform)
+def _find_index_by_id(entries, entry_id: str) -> int:
     for i, e in enumerate(entries):
-        if _normalize(e.get("platform", "")) == p:
+        if e.get("id") == entry_id:
             return i
     return -1
 
@@ -37,14 +32,15 @@ class VaultGUI(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Password Vault (Local, Encrypted)")
-        self.geometry("900x540")
-        self.minsize(820, 500)
+        self.geometry("920x560")
+        self.minsize(860, 520)
 
         self.vault_path: str | None = None
         self.vault_obj = None
         self.master_password: str | None = None
-        self.data = None
-        self.filtered_indices: list[int] = []
+        self.data = None 
+        self.filtered_ids: list[str] = []
+        self.selected_entry_id: str | None = None
 
         self._build_ui()
         self._set_locked_state(True)
@@ -94,9 +90,8 @@ class VaultGUI(tk.Tk):
         form = ttk.Frame(right)
         form.pack(fill="x")
 
-        self.var_platform = tk.StringVar()
+        self.var_name = tk.StringVar()
         self.var_username = tk.StringVar()
-        self.var_email = tk.StringVar()
         self.var_password = tk.StringVar()
 
         def row(label, widget, r):
@@ -104,13 +99,8 @@ class VaultGUI(tk.Tk):
             widget.grid(row=r, column=1, sticky="ew", pady=4)
             form.grid_columnconfigure(1, weight=1)
 
-        self.ent_platform = ttk.Entry(form, textvariable=self.var_platform)
-        self.ent_username = ttk.Entry(form, textvariable=self.var_username)
-        self.ent_email = ttk.Entry(form, textvariable=self.var_email)
-
-        row("Platform", self.ent_platform, 0)
-        row("Username", self.ent_username, 1)
-        row("Email", self.ent_email, 2)
+        row("Platform / Name", ttk.Entry(form, textvariable=self.var_name), 0)
+        row("Username / Email", ttk.Entry(form, textvariable=self.var_username), 1)
 
         pw_row = ttk.Frame(form)
         self.ent_password = ttk.Entry(pw_row, textvariable=self.var_password, show="•")
@@ -125,12 +115,12 @@ class VaultGUI(tk.Tk):
         self.btn_copy = ttk.Button(pw_row, text="Copy", command=self.copy_password)
         self.btn_copy.pack(side="left")
 
-        row("Password", pw_row, 3)
+        row("Password", pw_row, 2)
 
         notes_frame = ttk.Frame(form)
-        self.txt_notes = tk.Text(notes_frame, height=8, wrap="word")
+        self.txt_notes = tk.Text(notes_frame, height=9, wrap="word")
         self.txt_notes.pack(fill="both", expand=True)
-        row("Notes", notes_frame, 4)
+        row("Notes", notes_frame, 3)
 
         gen_row = ttk.Frame(right)
         gen_row.pack(fill="x", pady=(8, 0))
@@ -140,16 +130,14 @@ class VaultGUI(tk.Tk):
         ttk.Spinbox(gen_row, from_=8, to=64, textvariable=self.var_gen_len, width=5).pack(side="left", padx=6)
         self.var_gen_symbols = tk.BooleanVar(value=True)
         ttk.Checkbutton(gen_row, text="Symbols", variable=self.var_gen_symbols).pack(side="left")
-        ttk.Button(gen_row, text="Generate -> Password Field", command=self.generate_into_password).pack(
-            side="left", padx=8
-        )
+        ttk.Button(gen_row, text="Generate -> Password", command=self.generate_into_password).pack(side="left", padx=8)
 
         btns = ttk.Frame(right)
         btns.pack(fill="x", pady=10)
 
         self.btn_add = ttk.Button(btns, text="Add New", command=self.add_entry)
-        self.btn_update = ttk.Button(btns, text="Update", command=self.update_entry)
-        self.btn_delete = ttk.Button(btns, text="Delete", command=self.delete_entry)
+        self.btn_update = ttk.Button(btns, text="Update Selected", command=self.update_entry)
+        self.btn_delete = ttk.Button(btns, text="Delete Selected", command=self.delete_entry)
         self.btn_clear = ttk.Button(btns, text="Clear Form", command=self.clear_form)
 
         self.btn_add.pack(side="left", padx=(0, 6))
@@ -166,9 +154,6 @@ class VaultGUI(tk.Tk):
             self.ent_search,
             self.btn_clear_search,
             self.listbox,
-            self.ent_platform,
-            self.ent_username,
-            self.ent_email,
             self.ent_password,
             self.chk_show,
             self.btn_copy,
@@ -176,7 +161,6 @@ class VaultGUI(tk.Tk):
             self.btn_update,
             self.btn_delete,
             self.btn_clear,
-            self.txt_notes,
         ]:
             try:
                 w.configure(state=state)
@@ -184,13 +168,14 @@ class VaultGUI(tk.Tk):
                 pass
 
         self.txt_notes.configure(state="disabled" if locked else "normal")
-
         self.btn_lock.configure(state="disabled" if locked else "normal")
         self.btn_change_master.configure(state="disabled" if locked else "normal")
-
         self.lbl_status.configure(text="Locked" if locked else "Unlocked")
 
         if locked:
+            self.selected_entry_id = None
+            self.filtered_ids = []
+            self.var_search.set("")
             self.clear_form()
             self.listbox.delete(0, tk.END)
             self.lbl_path.configure(text="No vault opened" if not self.vault_path else self.vault_path)
@@ -213,13 +198,13 @@ class VaultGUI(tk.Tk):
         var2 = tk.StringVar()
 
         ttk.Label(dlg, text="Enter master password:").grid(row=0, column=0, sticky="w", padx=10, pady=(10, 4))
-        e1 = ttk.Entry(dlg, textvariable=var1, show="•", width=34)
+        e1 = ttk.Entry(dlg, textvariable=var1, show="•", width=36)
         e1.grid(row=1, column=0, padx=10)
         e1.focus_set()
 
         if confirm:
             ttk.Label(dlg, text="Confirm master password:").grid(row=2, column=0, sticky="w", padx=10, pady=(10, 4))
-            e2 = ttk.Entry(dlg, textvariable=var2, show="•", width=34)
+            e2 = ttk.Entry(dlg, textvariable=var2, show="•", width=36)
             e2.grid(row=3, column=0, padx=10)
 
         out = {"value": None}
@@ -255,6 +240,10 @@ class VaultGUI(tk.Tk):
         if not path:
             return
 
+        if os.path.exists(path):
+            if not messagebox.askyesno("Overwrite vault?", f"File exists:\n\n{path}\n\nOverwrite it?"):
+                return
+
         pw = self._ask_master_password(confirm=True, title="Create Vault")
         if pw is None:
             return
@@ -262,11 +251,17 @@ class VaultGUI(tk.Tk):
         try:
             vault_obj = create_new_vault(pw)
             save_vault_file(path, vault_obj)
+        except PermissionError:
+            messagebox.showerror(
+                "Permission denied",
+                "You do not have permission to write to this location.\n\nChoose another folder.",
+            )
+            return
         except Exception as e:
             messagebox.showerror("Error", str(e))
             return
 
-        messagebox.showinfo("Success", "Vault created. Now unlock it by opening the vault.")
+        messagebox.showinfo("Success", "Vault created. Now open it to unlock.")
         self.vault_path = path
         self.lbl_path.configure(text=path)
 
@@ -297,6 +292,8 @@ class VaultGUI(tk.Tk):
         self.master_password = pw
         self.data = data
 
+        self._migrate_add_entry_ids_if_missing()
+
         self.lbl_path.configure(text=path)
         self._set_locked_state(False)
         self.refresh_list()
@@ -305,7 +302,8 @@ class VaultGUI(tk.Tk):
         self.vault_obj = None
         self.master_password = None
         self.data = None
-        self.filtered_indices = []
+        self.filtered_ids = []
+        self.selected_entry_id = None
         self._set_locked_state(True)
 
     def change_master(self):
@@ -317,7 +315,7 @@ class VaultGUI(tk.Tk):
             return
 
         try:
-            salt = secrets.token_bytes(KDF_PARAMS["salt_len"])
+            salt = os.urandom(KDF_PARAMS["salt_len"])
             params = self.vault_obj.get("kdfParams", KDF_PARAMS.copy())
 
             vault_obj2 = encrypt_entries(new_pw, self.data, salt=salt, kdf_params=params)
@@ -326,7 +324,6 @@ class VaultGUI(tk.Tk):
 
             self.vault_obj = vault_obj2
             self.master_password = new_pw
-
             messagebox.showinfo("Success", "Master password changed and vault re-encrypted.")
         except Exception as e:
             messagebox.showerror("Error", str(e))
@@ -335,27 +332,52 @@ class VaultGUI(tk.Tk):
         write_data_back(self.vault_path, self.master_password, self.vault_obj, self.data)
         self.vault_obj = load_vault_file(self.vault_path)
 
+    def _migrate_add_entry_ids_if_missing(self):
+        """If older entries have no 'id', add UUIDs and save once."""
+        if not self.data or not self.vault_path:
+            return
+
+        changed = False
+        for e in self.data.entries:
+            if not e.get("id"):
+                e["id"] = str(uuid.uuid4())
+                e["updatedAt"] = e.get("updatedAt") or now_iso()
+                changed = True
+
+        if changed:
+            try:
+                self._save_current_data()
+            except Exception as e:
+                messagebox.showwarning(
+                    "Migration warning",
+                    "Vault opened, but failed to save ID migration.\n\n"
+                    f"Error: {e}\n\n"
+                    "You can continue, but saving entries may fail until this is fixed.",
+                )
+
     def refresh_list(self):
         if not self.data:
             return
 
-        q = _normalize(self.var_search.get())
-
+        q = _norm(self.var_search.get())
         self.listbox.delete(0, tk.END)
-        self.filtered_indices.clear()
+        self.filtered_ids.clear()
 
-        for i, e in enumerate(self.data.entries):
-            platform = str(e.get("platform", ""))
-            username = str(e.get("username", ""))
-            email = str(e.get("email", ""))
-            notes = str(e.get("notes", ""))
+        entries_with_idx = list(enumerate(self.data.entries))
+        entries_with_idx.sort(key=lambda t: (_norm(t[1].get("name", "")), _norm(t[1].get("username", ""))))
 
-            hay = " ".join([platform, username, email, notes]).lower()
+        for _, e in entries_with_idx:
+            hay = " ".join([str(e.get("name", "")), str(e.get("username", "")), str(e.get("notes", ""))]).lower()
             if not q or q in hay:
-                self.filtered_indices.append(i)
-                ident = username or email
-                suffix = f"  [{ident}]" if ident else ""
-                self.listbox.insert(tk.END, f"{platform}{suffix}")
+                eid = e.get("id") or ""
+                if not eid:
+                    continue
+                self.filtered_ids.append(eid)
+                self.listbox.insert(tk.END, f"{e.get('name','')}  [{e.get('username','')}]")
+
+        if self.selected_entry_id not in self.filtered_ids:
+            self.selected_entry_id = None
+            self.listbox.selection_clear(0, tk.END)
 
     def on_select(self):
         if not self.data:
@@ -364,145 +386,160 @@ class VaultGUI(tk.Tk):
         if not sel:
             return
 
-        list_pos = sel[0]
-        idx = self.filtered_indices[list_pos]
-        e = self.data.entries[idx]
+        entry_id = self.filtered_ids[sel[0]]
+        idx = _find_index_by_id(self.data.entries, entry_id)
+        if idx == -1:
+            return
 
-        self.var_platform.set(e.get("platform", ""))
+        e = self.data.entries[idx]
+        self.selected_entry_id = entry_id
+
+        self.var_name.set(e.get("name", ""))
         self.var_username.set(e.get("username", ""))
-        self.var_email.set(e.get("email", ""))
         self.var_password.set(e.get("password", ""))
 
-        self.txt_notes.configure(state="normal")
         self.txt_notes.delete("1.0", tk.END)
         self.txt_notes.insert("1.0", e.get("notes", ""))
 
     def clear_form(self):
-        self.var_platform.set("")
+        self.selected_entry_id = None
+        self.var_name.set("")
         self.var_username.set("")
-        self.var_email.set("")
         self.var_password.set("")
-
-        self.txt_notes.configure(state="normal")
+        try:
+            self.txt_notes.configure(state="normal")
+        except tk.TclError:
+            pass
         self.txt_notes.delete("1.0", tk.END)
-
         if self.data is None:
             self.txt_notes.configure(state="disabled")
-
-    def _validate_entry_fields(self, platform: str, username: str, email: str, password: str) -> bool:
-        if not platform:
-            messagebox.showerror("Error", "Platform is required.")
-            return False
-        if not password:
-            messagebox.showerror("Error", "Password is required (or generate one).")
-            return False
-        if not username and not email:
-            messagebox.showerror("Error", "Provide at least Username or Email.")
-            return False
-        return True
 
     def add_entry(self):
         if not self.data:
             return
 
-        platform = self.var_platform.get().strip()
+        name = self.var_name.get().strip()
         username = self.var_username.get().strip()
-        email = self.var_email.get().strip()
         password = self.var_password.get()
         notes = self.txt_notes.get("1.0", tk.END).rstrip("\n")
 
-        if not self._validate_entry_fields(platform, username, email, password):
+        if not name:
+            messagebox.showerror("Error", "Platform / Name is required.")
+            return
+        if not username:
+            messagebox.showerror("Error", "Username / Email is required.")
+            return
+        if not password:
+            messagebox.showerror("Error", "Password is required (or generate one).")
             return
 
-        idx = _find_index(self.data.entries, platform)
-        if idx != -1:
-            if not messagebox.askyesno("Overwrite?", "Entry exists. Overwrite?"):
-                return
+        for e in self.data.entries:
+            if _norm(e.get("name")) == _norm(name) and _norm(e.get("username")) == _norm(username):
+                if not messagebox.askyesno(
+                    "Duplicate entry?",
+                    "An entry with the same Platform and Username already exists.\n\n"
+                    "Add another anyway?",
+                ):
+                    return
+                break
 
         entry = {
-            "platform": platform,
+            "id": str(uuid.uuid4()),
+            "name": name,
             "username": username,
-            "email": email,
             "password": password,
             "notes": notes,
             "updatedAt": now_iso(),
         }
 
-        if idx == -1:
-            self.data.entries.append(entry)
-        else:
-            self.data.entries[idx] = entry
+        self.data.entries.append(entry)
 
         try:
             self._save_current_data()
             self.refresh_list()
-            messagebox.showinfo("Saved", f"Saved entry: {platform}")
+            messagebox.showinfo("Saved", f"Saved: {name} [{username}]")
         except Exception as e:
             messagebox.showerror("Error", str(e))
 
     def update_entry(self):
         if not self.data:
             return
-
-        platform = self.var_platform.get().strip()
-        if not platform:
-            messagebox.showerror("Error", "Platform is required.")
+        if not self.selected_entry_id:
+            messagebox.showerror("Error", "Select an entry from the list first.")
             return
 
-        idx = _find_index(self.data.entries, platform)
+        idx = _find_index_by_id(self.data.entries, self.selected_entry_id)
         if idx == -1:
-            messagebox.showerror("Error", "Entry not found. Use Add New to create it.")
+            messagebox.showerror("Error", "Selected entry not found.")
             return
 
+        name = self.var_name.get().strip()
         username = self.var_username.get().strip()
-        email = self.var_email.get().strip()
         password = self.var_password.get()
         notes = self.txt_notes.get("1.0", tk.END).rstrip("\n")
 
-        if not self._validate_entry_fields(platform, username, email, password):
+        if not name:
+            messagebox.showerror("Error", "Platform / Name is required.")
+            return
+        if not username:
+            messagebox.showerror("Error", "Username / Email is required.")
+            return
+        if not password:
+            messagebox.showerror("Error", "Password cannot be empty.")
             return
 
-        self.data.entries[idx] = {
-            "platform": platform,
-            "username": username,
-            "email": email,
-            "password": password,
-            "notes": notes,
-            "updatedAt": now_iso(),
-        }
+        for e in self.data.entries:
+            if e.get("id") != self.selected_entry_id and _norm(e.get("name")) == _norm(name) and _norm(e.get("username")) == _norm(username):
+                if not messagebox.askyesno(
+                    "Duplicate entry?",
+                    "Another entry already uses the same Platform and Username.\n\n"
+                    "Save anyway?",
+                ):
+                    return
+                break
+
+        e = self.data.entries[idx]
+        e["name"] = name
+        e["username"] = username
+        e["password"] = password
+        e["notes"] = notes
+        e["updatedAt"] = now_iso()
+        self.data.entries[idx] = e
 
         try:
             self._save_current_data()
             self.refresh_list()
             messagebox.showinfo("Updated", "Entry updated.")
-        except Exception as e:
-            messagebox.showerror("Error", str(e))
+        except Exception as ex:
+            messagebox.showerror("Error", str(ex))
 
     def delete_entry(self):
         if not self.data:
             return
-
-        platform = self.var_platform.get().strip()
-        if not platform:
-            messagebox.showerror("Error", "Select an entry first.")
+        if not self.selected_entry_id:
+            messagebox.showerror("Error", "Select an entry from the list first.")
             return
 
-        idx = _find_index(self.data.entries, platform)
+        idx = _find_index_by_id(self.data.entries, self.selected_entry_id)
         if idx == -1:
-            messagebox.showerror("Error", "Entry not found.")
+            messagebox.showerror("Error", "Selected entry not found.")
             return
 
-        if not messagebox.askyesno("Confirm delete", f"Delete '{platform}'?"):
+        e = self.data.entries[idx]
+        label = f"{e.get('name','')} [{e.get('username','')}]"
+        if not messagebox.askyesno("Confirm delete", f"Delete:\n\n{label}\n\n?"):
             return
 
         del self.data.entries[idx]
+        self.selected_entry_id = None
+
         try:
             self._save_current_data()
             self.refresh_list()
             self.clear_form()
             messagebox.showinfo("Deleted", "Entry deleted.")
-        except Exception as e:
-            messagebox.showerror("Error", str(e))
+        except Exception as ex:
+            messagebox.showerror("Error", str(ex))
 
     def generate_into_password(self):
         try:
